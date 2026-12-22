@@ -1,0 +1,136 @@
+name: SAG-100WM RAM test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget curl libelf-dev device-tree-compiler zstd python3-pyelftools
+      - name: Prepare OpenWrt and Chinese LuCI
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v24.10.5 https://github.com/openwrt/openwrt.git ow
+          cd ow
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cat > .config <<'CFG'
+          CONFIG_TARGET_mvebu=y
+          CONFIG_TARGET_mvebu_cortexa53=y
+          CONFIG_TARGET_mvebu_cortexa53_DEVICE_globalscale_espressobin=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CFG
+          make defconfig
+          for item in TARGET_mvebu_cortexa53_DEVICE_globalscale_espressobin TARGET_ROOTFS_INITRAMFS PACKAGE_luci PACKAGE_luci-i18n-base-zh-cn; do
+            grep -Fx "CONFIG_$item=y" .config
+          done
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/99-sag-test <<'NET'
+          #!/bin/sh
+          while uci -q delete network.@device[0]; do :; done
+          uci -q delete network.lan || true
+          uci -q delete network.wan || true
+          uci -q delete network.wan6 || true
+          uci set network.lan=interface
+          uci set network.lan.device=lan0
+          uci set network.lan.proto=static
+          uci set network.lan.ipaddr=192.168.88.1
+          uci set network.lan.netmask=255.255.255.0
+          uci commit network
+          uci set dhcp.lan=dhcp
+          uci set dhcp.lan.ignore=1
+          uci commit dhcp
+          NET
+          chmod +x files/etc/uci-defaults/99-sag-test
+      - name: Build initramfs
+        run: |
+          set -euo pipefail
+          cd ow
+          make -j8 download
+          make -j"$(nproc)" || make -j1 V=s
+      - name: Compile experimental board DTB and verify RAM output
+        run: |
+          set -euo pipefail
+          mkdir out
+          cd ow
+          k=(build_dir/target-*/linux-mvebu_cortexa53/linux-[0-9]*/arch/arm64/boot/dts/marvell/armada-372x.dtsi)
+          test "${#k[@]}" = 1
+          test -f "${k[0]}"
+          d=$(dirname "${k[0]}")
+          inc="$d/../../../../../include"
+          # Board wiring reference https://gist.github.com/dixyes/9a3ba1ddd5d54cf1d8819a79591039ab
+          # Experimental, no eMMC, SD, SPI, LTE GPIO or PCIe initialization.
+          cat > ../out/sag.dts <<'DTS'
+          // SPDX-License-Identifier: GPL-2.0-or-later
+          /dts-v1/;
+          #include "armada-372x.dtsi"
+          / {
+            model = "SAG-100WM experimental RAM test";
+            compatible = "experimental,sag100wm", "marvell,armada3720", "marvell,armada3710";
+            chosen { stdout-path = "serial0:115200n8"; bootargs = "console=ttyMV0,115200"; };
+            aliases { serial0 = &uart0; ethernet0 = &eth0; };
+            memory@0 { device_type = "memory"; reg = <0 0 0 0x20000000>; };
+          };
+          &uart0 { status = "okay"; };
+          &sdhci0 { status = "disabled"; };
+          &sdhci1 { status = "disabled"; };
+          &spi0 { status = "disabled"; };
+          &eth0 {
+            status = "okay";
+            pinctrl-names = "default";
+            pinctrl-0 = <&rgmii_pins>;
+            phy-mode = "rgmii";
+            fixed-link { speed = <1000>; full-duplex; };
+          };
+          &mdio {
+            status = "okay";
+            switch@0 {
+              compatible = "marvell,mv88e6085";
+              reg = <0>;
+              ports {
+                #address-cells = <1>;
+                #size-cells = <0>;
+                port@0 { reg = <0>; label = "lan2"; };
+                port@1 { reg = <1>; label = "lan1"; };
+                port@2 { reg = <2>; label = "lan0"; };
+                port@3 { reg = <3>; label = "wan1"; };
+                port@4 { reg = <4>; label = "wan0"; };
+                port@6 {
+                  reg = <6>;
+                  ethernet = <&eth0>;
+                  phy-mode = "rgmii-id";
+                  fixed-link { speed = <1000>; full-duplex; };
+                };
+              };
+            };
+          };
+          DTS
+          cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I "$d" -I "$inc" -I "$d/.." ../out/sag.dts > /tmp/sag.pp
+          dtc -I dts -O dtb -o ../out/sag.dtb /tmp/sag.pp
+          test "$(fdtget ../out/sag.dtb / model)" = "SAG-100WM experimental RAM test"
+          cp bin/targets/mvebu/cortexa53/*-globalscale_espressobin-initramfs-kernel.bin ../out/Image
+          cp .config ../out/build.config
+          git rev-parse HEAD > ../out/revision.txt
+          ./scripts/feeds list -fs >> ../out/revision.txt
+          cd ../out
+          python3 - <<'PY'
+          from pathlib import Path
+          data = Path("Image").read_bytes()
+          if data[56:60] != b"ARM\x64" or len(data) < 4194304:
+              raise SystemExit("Unexpected kernel format. Do not boot.")
+          PY
+          sha256sum Image sag.dtb sag.dts build.config revision.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SAG100WM-RAM-ONLY
+          path: out/
+          if-no-files-found: error
